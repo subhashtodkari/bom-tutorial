@@ -1,0 +1,138 @@
+plugins {
+    id 'java'
+}
+
+group = 'org.example'
+version = '1.0-SNAPSHOT'
+
+repositories {
+    mavenLocal()
+    mavenCentral()
+}
+
+dependencies {
+    implementation platform("org.example:sample-bom:${bomVersion}")
+    implementation "org.springframework.boot:spring-boot-starter"
+    implementation "org.springframework.boot:spring-boot-starter-web"
+
+    implementation "org.apache.poi:poi"
+    testImplementation platform('org.junit:junit-bom:5.10.0')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+}
+
+test {
+    useJUnitPlatform()
+}
+
+// Custom logic to parse BOM and apply 'Maven-like' property overrides recursively
+def bomGroup = 'org.example'
+def bomName = 'sample-bom'
+def bomVer = bomVersion
+
+def versionPropertyMap = [:] // Key: "group:artifact", Value: "propertyName"
+def bomDefinedProperties = [:] // Key: "propertyName", Value: "version"
+def visitedBoms = [] as Set // To prevent infinite recursion
+
+// Recursive function to parse BOMs
+// Explicitly typed as a Closure to allow self-reference
+def parseBom
+parseBom = { String groupId, String artifactId, String version ->
+    def bomKey = "${groupId}:${artifactId}:${version}"
+    if (visitedBoms.contains(bomKey)) {
+        return
+    }
+    visitedBoms.add(bomKey)
+    println "Parsing BOM: ${bomKey}"
+
+    try {
+        def bomFile = configurations.detachedConfiguration(
+            dependencies.create("${groupId}:${artifactId}:${version}@pom")
+        ).singleFile
+
+        if (bomFile.exists()) {
+            def pom = new XmlSlurper().parse(bomFile)
+            
+            // 0. Extract properties defined in THIS BOM
+            // Since we process top-down, we use putIfAbsent (effectively) to let higher-level BOMs win
+            // or simply put if not exists.
+            def props = pom.properties
+            if (!props.isEmpty()) {
+                 props.children().each { node ->
+                     def propName = node.name()
+                     def propVal = node.text()
+                     if (!bomDefinedProperties.containsKey(propName)) {
+                         bomDefinedProperties[propName] = propVal
+                         // println "  Found property: ${propName} = ${propVal}"
+                     }
+                 }
+            }
+
+            // 1. Extract property mappings from this BOM
+            pom.dependencyManagement.dependencies.dependency.each { dep ->
+                def ver = dep.version.text()
+                if (ver.startsWith('${') && ver.endsWith('}')) {
+                     def propName = ver.substring(2, ver.length() - 1)
+                     def key = "${dep.groupId.text()}:${dep.artifactId.text()}".toString()
+                     // Map relation is global
+                     versionPropertyMap[key] = propName
+                }
+                
+                // 2. Check for nested BOMs (scope=import, type=pom)
+                def scope = dep.scope.text()
+                def type = dep.type.text()
+                if (scope == 'import' && type == 'pom') {
+                    // Resolve nested version
+                    def nestedVer = ver
+                    if (ver.startsWith('${') && ver.endsWith('}')) {
+                         def propName = ver.substring(2, ver.length() - 1)
+                         // Try to resolve property from Project > Encoutered BOM properties
+                         if (project.hasProperty(propName)) {
+                             nestedVer = project.findProperty(propName).toString()
+                         } else if (bomDefinedProperties.containsKey(propName)) {
+                             nestedVer = bomDefinedProperties[propName]
+                         }
+                    }
+                    
+                    if (!nestedVer.startsWith('${')) {
+                        parseBom(dep.groupId.text(), dep.artifactId.text(), nestedVer)
+                    } else {
+                         println "Skipping unresolved nested BOM version: ${nestedVer}"
+                    }
+                }
+            }
+        }
+    } catch (Exception e) {
+        println "Failed to parse BOM ${bomKey}: ${e.message}"
+    }
+}
+
+// Start parsing from the root BOM
+parseBom(bomGroup, bomName, bomVer)
+println "Property Map Size: ${versionPropertyMap.size()}"
+println "Resolved BOM Properties: ${bomDefinedProperties.size()}"
+
+// 3. Apply resolution strategy
+configurations.all {
+    resolutionStrategy.eachDependency { details ->
+        def key = "${details.requested.group}:${details.requested.name}".toString()
+        if (versionPropertyMap.containsKey(key)) {
+            def propName = versionPropertyMap[key]
+            
+            def overrideVersion = null
+            def source = null
+            
+            if (project.hasProperty(propName)) {
+                overrideVersion = project.findProperty(propName).toString()
+                source = "property ${propName}"
+            } else if (bomDefinedProperties.containsKey(propName)) {
+                overrideVersion = bomDefinedProperties[propName]
+                source = "BOM property ${propName}"
+            }
+            
+            if (overrideVersion != null) {
+                details.because("Overridden by ${source}").useVersion(overrideVersion)
+                // println "Overriding ${key} to ${overrideVersion} from ${source}"
+            }
+        }
+    }
+}
