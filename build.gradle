@@ -1,0 +1,86 @@
+plugins {
+    id 'java-platform'
+    id 'maven-publish'
+}
+
+group = 'org.example'
+version = '1.1-SNAPSHOT'
+
+javaPlatform {
+    allowDependencies()
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    // Import other BOMs
+    api platform("org.springframework.boot:spring-boot-dependencies:${project.findProperty('spring-boot.version')}")
+    api platform("org.springframework.cloud:spring-cloud-dependencies:${project.findProperty('spring-cloud.version')}")
+
+    constraints {
+        api "org.apache.poi:poi:${project.findProperty('poi.version')}"
+    }
+}
+
+publishing {
+    publications {
+        maven(MavenPublication) {
+            from components.javaPlatform
+            
+            pom.withXml {
+                def node = asNode()
+                def props = node.appendNode('properties')
+                
+                // Get versions from project properties
+                def springBootVer = project.findProperty('spring-boot.version')
+                def springCloudVer = project.findProperty('spring-cloud.version')
+                def poiVer = project.findProperty('poi.version')
+                def tomcatVer = project.findProperty('tomcat.version')
+
+                // Add properties to POM
+                props.appendNode('spring-boot.version', springBootVer)
+                props.appendNode('spring-cloud.version', springCloudVer)
+                props.appendNode('poi.version', poiVer)
+                props.appendNode('tomcat.version', tomcatVer)
+                
+                // Create a map for replacement
+                def versionMap = [
+                    (springBootVer): '${spring-boot.version}',
+                    (springCloudVer): '${spring-cloud.version}',
+                    (poiVer): '${poi.version}'
+                ]
+                
+                // Helper to replace version in a dependency node
+                def replaceVersion = { dep ->
+                    // access children by name returns a NodeList
+                    def versionNodeList = dep.get('version')
+                    if (versionNodeList && !versionNodeList.isEmpty()) {
+                        def versionNode = versionNodeList[0]
+                        def currentVersion = versionNode.text()
+                        if (versionMap.containsKey(currentVersion)) {
+                            versionNode.setValue(versionMap[currentVersion])
+                        }
+                    }
+                }
+
+                // Replace versions in dependency management
+                // dependencyManagement is a child of project
+                def dependencyManagement = node.get('dependencyManagement')
+                if (dependencyManagement) {
+                     def dependencies = dependencyManagement[0].get('dependencies')
+                     if (dependencies) {
+                         dependencies[0].get('dependency').each { replaceVersion(it) }
+                     }
+                }
+                
+                // Also check regular dependencies if any
+                def dependencies = node.get('dependencies')
+                if (dependencies) {
+                    dependencies[0].get('dependency').each { replaceVersion(it) }
+                }
+            }
+        }
+    }
+}
